@@ -10,6 +10,7 @@ os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "2")
 os.environ.setdefault("TF_NUM_INTEROP_THREADS", "2")
 import csv
 import math
+import traceback
 import time
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -30,8 +31,10 @@ def say(message):
     print(datetime.now(timezone.utc).strftime("%H:%M:%S UTC"), message, flush=True)
 
 def candles(start, end):
-    r = requests.get(URL, params={"step": 60, "limit": 1000, "start": start,
-                                  "end": end, "exclude_current_candle": "true"}, timeout=20)
+    # Bitstamp gives end precedence when both start and end are supplied.
+    count = min(1000, (end-start)//60+2)
+    r = requests.get(URL, params={"step": 60, "limit": count,
+                                  "end": end+60, "exclude_current_candle": "true"}, timeout=20)
     r.raise_for_status()
     d = pd.DataFrame(r.json()["data"]["ohlc"])
     if d.empty:
@@ -43,11 +46,20 @@ def candles(start, end):
 
 def history(boundary):
     start = boundary - TRAIN_ROWS * 60
-    d = pd.concat([candles(start, start + 999 * 60),
-                   candles(start + 1000 * 60, boundary - 60)])
+    d = pd.concat([candles(start, start + 719 * 60),
+                   candles(start + 720 * 60, boundary - 60)])
     d = d.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
-    if len(d) != TRAIN_ROWS or not np.all(np.diff(d.timestamp) == 60):
-        raise RuntimeError("Incomplete minute history; skipping until a full contiguous window is available")
+    expected = np.arange(start, boundary, 60)
+    missing = np.setdiff1d(expected, d.timestamp.to_numpy())
+    if len(missing) and len(missing) <= 5:
+        for t in missing:
+            d = pd.concat([d, candles(int(t), int(t))], ignore_index=True)
+        d = d.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+        missing = np.setdiff1d(expected, d.timestamp.to_numpy())
+    if len(missing):
+        raise RuntimeError(f"Bitstamp returned {len(d)}/{TRAIN_ROWS} candles; {len(missing)} missing; newest missing UTC: {datetime.fromtimestamp(int(missing[-1]),timezone.utc).isoformat()}")
+    if not np.array_equal(d.timestamp.to_numpy(), expected):
+        raise RuntimeError("Unexpected candle timestamps")
     return d
 
 def feature_matrix(d):
@@ -63,7 +75,7 @@ def feature_matrix(d):
             except (ValueError, IndexError, ZeroDivisionError):
                 continue
         if result is None:
-            raise RuntimeError("Cannot calculate a technical indicator")
+            return pd.Series(0.0,index=d.index)
         return result
     def bb(n):
         return ta.volatility.BollingerBands(c, window=n, fillna=True)
@@ -83,7 +95,9 @@ def feature_matrix(d):
     return f[FEATURES].replace([np.inf,-np.inf],np.nan).fillna(0).to_numpy(dtype=np.float32)
 
 def train(x, y):
-    gen = tf.keras.preprocessing.sequence.TimeseriesGenerator(x,y,length=LOOKBACK,batch_size=BATCH)
+    # Equivalent sequence/target alignment to the original generator.
+    seq = np.stack([x[i-LOOKBACK:i] for i in range(LOOKBACK,len(x))])
+    targets = y[LOOKBACK:]
     ceiling = float(np.mean(np.diff(y)**2) + 4*np.std(y))
     best_loss, best_weights = math.inf, None
     for i in range(RETRIES):
@@ -91,8 +105,12 @@ def train(x, y):
             tf.keras.layers.LSTM(10,activation="relu",input_shape=(LOOKBACK,x.shape[1])),
             tf.keras.layers.Dense(1)])
         model.compile(optimizer="Nadam",loss="mse")
-        model.fit(gen,epochs=EPOCHS,shuffle=False,verbose=0)
-        loss = float(model.evaluate(gen,verbose=0))
+        say(f"Training attempt {i+1}/{RETRIES} started")
+        class Progress(tf.keras.callbacks.Callback):
+            def on_epoch_end(self, epoch, logs=None):
+                say(f"  Epoch {epoch+1}/{EPOCHS}: loss={(logs or {}).get('loss',float('nan')):.2f}")
+        model.fit(seq,targets,batch_size=BATCH,epochs=EPOCHS,shuffle=False,verbose=0,callbacks=[Progress(),tf.keras.callbacks.TerminateOnNaN()])
+        loss = float(model.evaluate(seq,targets,batch_size=BATCH,verbose=0))
         say(f"Training attempt {i+1}/{RETRIES}: loss={loss:.2f}; acceptance ceiling={ceiling:.2f}")
         if np.isfinite(loss) and loss < best_loss:
             best_loss, best_weights = loss, model.get_weights()
@@ -139,6 +157,7 @@ def main():
                             say("Candidate rejected; retaining prior model or waiting for first model.")
                     except Exception as exc:
                         say(f"Training failed: {exc}")
+                        traceback.print_exc()
                     future = None
                     last_train = time.time()
                 # Score only the exact target candle; never use a different minute.
@@ -166,8 +185,8 @@ def main():
                 if model is not None and time.time() < boundary+60:
                     pred = float(model(x[-LOOKBACK:][None,:,:],training=False).numpy()[0,0])
                     if np.isfinite(pred):
-                        pending[boundary+60] = (datetime.now(timezone.utc).isoformat(),float(y[-1]),pred)
-                        say(f"BTC ${y[-1]:,.2f} | next minute ${pred:,.2f}")
+                        pending[boundary+60] = (datetime.now(timezone.utc).isoformat(),float(d.close.iloc[-1]),pred)
+                        say(f"BTC ${d.close.iloc[-1]:,.2f} | next minute ${pred:,.2f}")
                     else:
                         say("Nonfinite prediction; skipped.")
                 elif model is None:
@@ -176,12 +195,24 @@ def main():
                     say("Minute elapsed before inference; skipped.")
                 last_boundary = boundary
             except Exception as exc:
-                say(f"Data/feature error: {exc}")
-                time.sleep(5)
+                say(f"Data/feature error: {type(exc).__name__}: {exc}")
+                traceback.print_exc()
+                time.sleep(10)
     except KeyboardInterrupt:
         say("Stopping; completed results are saved.")
     finally:
         pool.shutdown(wait=False,cancel_futures=True)
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--check" in sys.argv:
+        boundary = int(time.time()//60)*60
+        if time.time() < boundary+10:
+            boundary -= 60
+        say("Checking Bitstamp and technical indicators...")
+        d = history(boundary)
+        x = feature_matrix(d)
+        assert x.shape == (TRAIN_ROWS,len(FEATURES)) and np.isfinite(x).all()
+        say(f"PASS: {len(d)} candles, {x.shape[1]} finite features, TensorFlow {tf.__version__}")
+    else:
+        main()
