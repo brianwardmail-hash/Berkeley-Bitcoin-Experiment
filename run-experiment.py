@@ -91,7 +91,7 @@ def feature_matrix(d):
     f["roc"] = best(lambda n: ta.momentum.roc(c,window=n,fillna=True))
     f["rsi"] = best(lambda n: ta.momentum.RSIIndicator(c,window=n,fillna=True).rsi())
     f["trix"] = best(lambda n: ta.trend.TRIXIndicator(c,window=n,fillna=True).trix())
-    f["willr"] = best(lambda n: ta.momentum.WilliamsRIndicator(h,l,c,lbp=n,fillna=True).wr())
+    f["willr"] = best(lambda n: ta.momentum.WilliamsRIndicator(h,l,c,lbp=n,fillna=True).williams_r())
     return f[FEATURES].replace([np.inf,-np.inf],np.nan).fillna(0).to_numpy(dtype=np.float32)
 
 def train(x, y):
